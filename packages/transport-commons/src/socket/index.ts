@@ -24,7 +24,7 @@ export function socket({ done, emit, socketMap, socketKey, getParams }: SocketOp
     app.configure(channels())
     app.configure(routing())
 
-    app.on('publish', getDispatcher(emit, socketMap, socketKey))
+    app.on('publish', getDispatcher(emit, socketMap, socketKey, app))
     app.on('disconnect', leaveChannels)
     app.on('logout', (_authResult: any, params: Params) => {
       const { connection } = params

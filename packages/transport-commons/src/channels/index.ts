@@ -75,6 +75,15 @@ export function channels() {
           const logError = (error: any) => debug(`Error in '${hook.path} ${event}' publisher`, error)
           const servicePublishers = (service as unknown as PublishMixin)[keys.PUBLISHERS]
           const appPublishers = (app as unknown as PublishMixin)[keys.PUBLISHERS]
+
+          // Commit the rule generation together with the event while the
+          // handler runs synchronously. A publisher that resolves after a rule
+          // hot-swap still carries the generation the event was selected under
+          // and the dispatcher can tell the batch is stale.
+          const committedRulesVersion =
+            ((service as unknown as PublishMixin)[keys.RULES_VERSION] || 0) +
+            ((app as unknown as PublishMixin)[keys.RULES_VERSION] || 0)
+
           // This will return the first publisher list that is not empty
           // In the following precedence
           const publisher =
@@ -100,6 +109,8 @@ export function channels() {
                   ? flattenDeep(result).filter(Boolean)
                   : ([result] as Channel[])
                 const channel = new CombinedChannel(results)
+
+                channel.rulesVersion = committedRulesVersion
 
                 if (channel && channel.length > 0) {
                   app.emit('publish', event, channel, hook, data)

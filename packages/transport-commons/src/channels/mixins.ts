@@ -8,11 +8,13 @@ const debug = createDebug('@feathersjs/transport-commons/channels/mixins')
 const PUBLISHERS = Symbol.for('@feathersjs/transport-commons/publishers')
 const CHANNELS = Symbol.for('@feathersjs/transport-commons/channels')
 const ALL_EVENTS = Symbol.for('@feathersjs/transport-commons/all-events')
+const RULES_VERSION = Symbol.for('@feathersjs/transport-commons/rules-version')
 
 export const keys = {
   PUBLISHERS: PUBLISHERS as typeof PUBLISHERS,
   CHANNELS: CHANNELS as typeof CHANNELS,
-  ALL_EVENTS: ALL_EVENTS as typeof ALL_EVENTS
+  ALL_EVENTS: ALL_EVENTS as typeof ALL_EVENTS,
+  RULES_VERSION: RULES_VERSION as typeof RULES_VERSION
 }
 
 export interface ChannelMixin {
@@ -70,6 +72,7 @@ export type Publisher<T = any, A = Application, S = any> = (
 
 export interface PublishMixin<T = any> {
   [PUBLISHERS]: { [ALL_EVENTS]?: Publisher<T>; [key: string]: Publisher<T> }
+  [RULES_VERSION]: number
   publish(event: Event, publisher: Publisher<T>): this
   registerPublisher(event: Event, publisher: Publisher<T>): this
 }
@@ -77,6 +80,7 @@ export interface PublishMixin<T = any> {
 export function publishMixin() {
   const result: PublishMixin = {
     [PUBLISHERS]: {},
+    [RULES_VERSION]: 0,
 
     publish(...args) {
       return this.registerPublisher(...args)
@@ -98,7 +102,12 @@ export function publishMixin() {
 
       const publishers = this[PUBLISHERS]
 
-      publishers[event] = publisher
+      // Only advance the rule generation when the rule actually changes so
+      // registering the same publisher twice does not invalidate in-flight events.
+      if (publishers[event] !== publisher) {
+        publishers[event] = publisher
+        this[RULES_VERSION]++
+      }
 
       return this
     }
