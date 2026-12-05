@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events'
 import { NextFunction, HookContext as BaseHookContext } from '@feathersjs/hooks'
+import { IdempotencyEntry, RollbackHandler, Transaction } from './transaction'
 
 type SelfOrArray<S> = S | S[]
 type OptionalPick<T, K extends PropertyKey> = Pick<T, Extract<keyof T, K>>
@@ -9,6 +10,62 @@ type Entries<T> = {
 type GetKeyByValue<Obj, Value> = Extract<Entries<Obj>[number], [PropertyKey, Value]>[0]
 
 export type { NextFunction }
+
+/**
+ * Storage for idempotency entries. The default implementation keeps entries
+ * in memory; a custom implementation can be backed by a shared cache or
+ * database so duplicate submissions are de-duplicated across processes.
+ */
+export interface IdempotencyStore {
+  /**
+   * Synchronously reserve a business key for an in-flight call. Returns the
+   * existing entry when the key is already known (and not expired) or
+   * `undefined` when a new pending entry was created. Stores backed by an
+   * asynchronous resource may omit this method; callers then fall back to
+   * {@link IdempotencyStore.create}.
+   */
+  reserve?(key: string): IdempotencyEntry | undefined
+  /**
+   * Reserve a business key asynchronously. Resolves with the existing entry
+   * when the key is already known, or `undefined` when a new entry was
+   * created.
+   */
+  create(key: string): Promise<IdempotencyEntry | undefined>
+  get(key: string): Promise<IdempotencyEntry | undefined>
+  update(key: string, patch: Partial<IdempotencyEntry>): Promise<IdempotencyEntry>
+  remove(key: string): Promise<void>
+  clear?(): Promise<void>
+}
+
+export interface IdempotencyOptions {
+  /**
+   * Methods that participate in idempotency. Defaults to all service methods.
+   */
+  methods?: string[] | readonly string[]
+  /**
+   * How long finished entries are kept for replays in milliseconds.
+   */
+  ttl?: number
+  /**
+   * The store used to keep idempotency entries. Defaults to a process-local
+   * in-memory store.
+   */
+  store?: IdempotencyStore
+}
+
+/**
+ * Information about the idempotency handling of a service call, exposed on
+ * the hook context as `context.idempotency`.
+ */
+export interface IdempotencyInfo {
+  key: string
+  status: 'pending' | 'completed' | 'error' | 'cancelled'
+  /**
+   * `true` when this call did not run the service method but replayed the
+   * result stored for the same business key.
+   */
+  replayed?: boolean
+}
 
 /**
  * The object returned from `.find` call by standard database adapters
@@ -41,6 +98,12 @@ export interface ServiceOptions<MethodTypes = string> {
    * Initial data to always add as route params to this service.
    */
   routeParams?: { [key: string]: any }
+  /**
+   * Enables business-key idempotency for this service. Calls carrying the same
+   * `params.idempotencyKey` (or `Idempotency-Key` header) are then coalesced
+   * while in flight and replay their stored, distinguishable result afterwards.
+   */
+  idempotency?: IdempotencyOptions | boolean
 }
 
 export interface ClientService<
@@ -332,6 +395,18 @@ export interface Params<Q = Query> {
   provider?: string
   route?: { [key: string]: any }
   headers?: { [key: string]: any }
+  /**
+   * An `AbortSignal` used to cancel a service call. A cancelled call stops
+   * running further hooks, never publishes events and rejects with a
+   * `CallCancelledError`.
+   */
+  signal?: AbortSignal
+  /**
+   * A business key making this call idempotent for services configured with
+   * the `idempotency` option. Can also be passed through an
+   * `Idempotency-Key` header.
+   */
+  idempotencyKey?: string
 }
 
 export interface PaginationOptions {
@@ -441,6 +516,26 @@ export interface HookContext<A = Application, S = any> extends BaseHookContext<S
    * The event emitted by this method. Can be set to `null` to skip event emitting.
    */
   event: string | null
+  /**
+   * The business key used for idempotency (`params.idempotencyKey` or the
+   * `Idempotency-Key` header), when present.
+   */
+  idempotencyKey?: string
+  /**
+   * Information about the idempotency handling of this call. Populated once a
+   * call has been stored or replayed through an idempotent service.
+   */
+  idempotency?: IdempotencyInfo
+  /**
+   * Register a handler that runs (in reverse registration order) when the
+   * call fails or is cancelled, allowing hooks and adapters to undo work.
+   */
+  onRollback?(handler: RollbackHandler): void
+  /**
+   * The active transaction of the call, if any. The same transaction is shared
+   * by nested service calls so events are buffered and published together.
+   */
+  readonly transaction?: Transaction
 }
 
 // Regular hook typings

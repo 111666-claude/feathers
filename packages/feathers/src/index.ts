@@ -14,6 +14,7 @@ export { version, Feathers }
 export * from './hooks'
 export * from './declarations'
 export * from './service'
+export * from './transaction'
 
 if (typeof module !== 'undefined') {
   module.exports = Object.assign(feathers, module.exports)

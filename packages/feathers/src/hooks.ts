@@ -18,6 +18,7 @@ import {
   HookType
 } from './declarations'
 import { defaultServiceArguments, getHookMethods } from './service'
+import { idempotencyHook, throwIfAborted, wrapAbortableMethod } from './transaction'
 
 type ConvertedMap = { [type in HookType]: ReturnType<typeof convertHookData> }
 
@@ -185,24 +186,39 @@ export function hookMixin<A>(this: A, service: FeathersService<A>, path: string,
 
   const hookMethods = getHookMethods(service, options)
 
+  // Make every hook-enabled method honour `params.signal` at its deepest
+  // point, so a cancellation is raised through the normal error-hook path and
+  // never reaches `after` hooks. Wrapping happens before the hooks engine
+  // binds the method, preserving `.original`, `.createContext` etc.
+  hookMethods.forEach((method) => {
+    const original = (service as any)[method]
+
+    if (typeof original === 'function') {
+      ;(service as any)[method] = wrapAbortableMethod(original, method)
+    }
+  })
+
   const serviceMethodHooks = hookMethods.reduce((res, method) => {
     const params = (defaultServiceArguments as any)[method] || ['data', 'params']
 
-    res[method] = new FeathersHookManager<A>(this, method).params(...params).props({
-      app: this,
-      path,
-      method,
-      service,
-      event: null,
-      type: 'around',
-      get statusCode() {
-        return this.http?.status
-      },
-      set statusCode(value: number) {
-        this.http = this.http || {}
-        this.http.status = value
-      }
-    })
+    res[method] = new FeathersHookManager<A>(this, method)
+      .params(...params)
+      .props({
+        app: this,
+        path,
+        method,
+        service,
+        event: null,
+        type: 'around',
+        get statusCode() {
+          return this.http?.status
+        },
+        set statusCode(value: number) {
+          this.http = this.http || {}
+          this.http.status = value
+        }
+      })
+      .middleware([idempotencyHook])
 
     return res
   }, {} as BaseHookMap)
@@ -211,9 +227,62 @@ export function hookMixin<A>(this: A, service: FeathersService<A>, path: string,
 
   hooks(service, serviceMethodHooks)
 
+  // Register an internal `before` guard per method, folded into the same
+  // `collect()` wrapper that runs user before/after/error hooks. Throwing the
+  // cancellation there routes it through `error` hooks and prevents `after`
+  // hooks from running. It is kept separate from user hooks so it never shows
+  // up in registered hook lists.
+  const hookStore = (service as any).__hooks as HookStore
+  const abortGuards = new Map<string, HookFunction>()
+
+  hookMethods.forEach((method) => {
+    const guard: HookFunction = (context: HookContext) => {
+      throwIfAborted(context)
+      return context
+    }
+
+    abortGuards.set(method, guard)
+    // Before: the guard leads so an already-aborted call skips user before
+    // hooks. After: the engine reverses the list, so appending the guard makes
+    // it run first in the after phase, stopping user after hooks on an abort
+    // that landed during the method while leaving error-hook recovery intact.
+    hookStore.before[method] = [guard, ...(hookStore.before[method] || [])]
+    hookStore.after[method] = [...(hookStore.after[method] || []), guard]
+    hookStore.collected[method] = [
+      collect({
+        before: hookStore.before[method],
+        after: hookStore.after[method],
+        error: hookStore.error[method] || []
+      })
+    ]
+  })
+
   service.hooks = function (this: any, hookOptions: any) {
     if (hookOptions.before || hookOptions.after || hookOptions.error || hookOptions.around) {
-      return registerHooks.call(this, hookOptions)
+      const result = registerHooks.call(this, hookOptions)
+
+      // User-registered legacy hooks rebuild `collected`; re-attach the abort
+      // guards (leading before hook, trailing after hook) of every method.
+      hookMethods.forEach((method) => {
+        const store = (this as any).__hooks as HookStore
+        const guard = abortGuards.get(method)
+
+        store.before[method] = [guard, ...(store.before[method] || [])].filter(
+          (fn, index, all) => all.indexOf(fn) === index
+        )
+        store.after[method] = [...(store.after[method] || []), guard].filter(
+          (fn, index, all) => all.indexOf(fn) === index
+        )
+        store.collected[method] = [
+          collect({
+            before: store.before[method],
+            after: store.after[method],
+            error: store.error[method] || []
+          })
+        ]
+      })
+
+      return result
     }
 
     if (Array.isArray(hookOptions)) {

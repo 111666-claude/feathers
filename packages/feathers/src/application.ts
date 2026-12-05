@@ -4,6 +4,7 @@ import { stripSlashes, createDebug } from '@feathersjs/commons'
 import { HOOKS, hooks, middleware } from '@feathersjs/hooks'
 import { eventHook, eventMixin } from './events'
 import { hookMixin } from './hooks'
+import { eventBufferMixin, idempotencyMixin, transactionHook } from './transaction'
 import { wrapService, getServiceOptions, protectedMethods } from './service'
 import {
   FeathersApplication,
@@ -25,7 +26,12 @@ export class Feathers<Services, Settings>
 {
   services: Services = {} as Services
   settings: Settings = {} as Settings
-  mixins: ServiceMixin<Application<Services, Settings>>[] = [hookMixin, eventMixin]
+  mixins: ServiceMixin<Application<Services, Settings>>[] = [
+    hookMixin,
+    eventMixin,
+    eventBufferMixin,
+    idempotencyMixin
+  ]
   version: string = version
   _isSetup = false
 
@@ -34,8 +40,12 @@ export class Feathers<Services, Settings>
   constructor() {
     super()
     this.registerHooks = enableHooks(this)
+    // Order matters: the transaction wraps the original event hook so service
+    // events are buffered and only published once the full call committed.
+    // Cancellation is enforced inside the hook chain (a framework `before`
+    // guard and the abort-aware service methods) so `error` hooks still run.
     this.registerHooks({
-      around: [eventHook]
+      around: [transactionHook, eventHook]
     })
   }
 
