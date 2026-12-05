@@ -1,7 +1,38 @@
-import { AuthenticationClient, AuthenticationClientOptions } from './core'
+import { AuthenticationClient, AuthenticationClientOptions, AuthenticateTransactionOptions } from './core'
 import * as hooks from './hooks'
 import { Application } from '@feathersjs/feathers'
 import { Storage, MemoryStorage, StorageWrapper } from './storage'
+import { GenerationTracker } from './generation'
+import {
+  CredentialStore,
+  CredentialEnvelope,
+  StoredCredentials,
+  CredentialMigrationResult,
+  StorageDegradationInfo,
+  CredentialStorageStatus,
+  DEFAULT_CREDENTIAL_STORAGE_KEY,
+  CREDENTIAL_FORMAT,
+  CREDENTIAL_FORMAT_VERSION
+} from './credential-store'
+import { AuthTransactionCoordinator, AuthTransactionContext } from './transaction'
+import {
+  classifyAuthError,
+  AuthErrorClassification,
+  AuthErrorCategory,
+  attachClassification,
+  isSessionInvalidatingError
+} from './classify'
+import {
+  redactObject,
+  redactValue,
+  maskSecret,
+  sanitizeMessage,
+  isJwtLike,
+  decodeJwtPayload,
+  inspectCredentialToken,
+  authDebug,
+  REDACTED
+} from './security'
 
 declare module '@feathersjs/feathers/lib/declarations' {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -24,7 +55,41 @@ export const getDefaultStorage = () => {
   return new MemoryStorage()
 }
 
-export { AuthenticationClient, AuthenticationClientOptions, Storage, MemoryStorage, hooks }
+export {
+  AuthenticationClient,
+  AuthenticationClientOptions,
+  AuthenticateTransactionOptions,
+  Storage,
+  MemoryStorage,
+  StorageWrapper,
+  GenerationTracker,
+  CredentialStore,
+  CredentialEnvelope,
+  StoredCredentials,
+  CredentialMigrationResult,
+  StorageDegradationInfo,
+  CredentialStorageStatus,
+  DEFAULT_CREDENTIAL_STORAGE_KEY,
+  CREDENTIAL_FORMAT,
+  CREDENTIAL_FORMAT_VERSION,
+  AuthTransactionCoordinator,
+  AuthTransactionContext,
+  classifyAuthError,
+  AuthErrorClassification,
+  AuthErrorCategory,
+  attachClassification,
+  isSessionInvalidatingError,
+  redactObject,
+  redactValue,
+  maskSecret,
+  sanitizeMessage,
+  isJwtLike,
+  decodeJwtPayload,
+  inspectCredentialToken,
+  authDebug,
+  REDACTED,
+  hooks
+}
 
 export type ClientConstructor = new (
   app: Application,
@@ -37,6 +102,8 @@ export const defaults: AuthenticationClientOptions = {
   header: 'Authorization',
   scheme: 'Bearer',
   storageKey: 'feathers-jwt',
+  credentialStorageKey: DEFAULT_CREDENTIAL_STORAGE_KEY,
+  storageFormat: 'auto',
   locationKey: 'access_token',
   locationErrorKey: 'error',
   jwtStrategy: 'jwt',
