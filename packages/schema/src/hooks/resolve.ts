@@ -32,6 +32,8 @@ export const resolveQuery =
   <H extends HookContext>(...resolvers: Resolver<any, H>[]) =>
   async (context: H, next?: NextFunction) => {
     const data = context?.params?.query || {}
+    // Resolve against a working copy; context.params.query is only replaced
+    // once every resolver succeeded so a failure keeps the original query.
     const query = await runResolvers(resolvers, data, context)
 
     context.params = {
@@ -54,13 +56,14 @@ export const resolveData =
         originalContext: context
       }
 
-      if (Array.isArray(data)) {
-        context.data = await Promise.all(
-          data.map((current) => runResolvers(resolvers, current, context, status))
-        )
-      } else {
-        context.data = await runResolvers(resolvers, data, context, status)
-      }
+      // Everything is resolved into fresh working copies first. context.data
+      // is replaced only after all entries (and all resolvers) succeeded;
+      // on failure the original input stays untouched.
+      const resolved = Array.isArray(data)
+        ? await Promise.all(data.map((current) => runResolvers(resolvers, current, context, status)))
+        : await runResolvers(resolvers, data, context, status)
+
+      context.data = resolved
     }
 
     if (typeof next === 'function') {
@@ -99,6 +102,9 @@ export const resolveResult = <H extends HookContext>(...resolvers: Resolver<any,
     const status = context.params.resolve
     const { isPaginated, data } = getResult(context)
 
+    // Build the full resolved result before touching context.result. If any
+    // record (or any resolver in the chain) rejects, the original result stays
+    // in place and no partial data is visible.
     const result = Array.isArray(data)
       ? await Promise.all(data.map(async (current) => runResolvers(resolvers, current, context, status)))
       : await runResolvers(resolvers, data, context, status)
@@ -131,13 +137,22 @@ export const getDispatch = (value: any): any =>
   typeof value === 'object' && value !== null && value[DISPATCH] ? value[DISPATCH] : null
 
 export const setDispatch = (current: any, dispatch: any) => {
+  // `configurable: true` so a failed transaction can remove a dispatch it
+  // created (see resolveExternal rollback) while keeping the symbol hidden
+  // from enumeration and external serialization.
   Object.defineProperty(current, DISPATCH, {
     value: dispatch,
     enumerable: false,
-    configurable: false
+    configurable: true
   })
 
   return dispatch
+}
+
+const deleteDispatch = (current: any) => {
+  if (getDispatch(current) !== null) {
+    delete (current as any)[DISPATCH]
+  }
 }
 
 export const resolveExternal =
@@ -156,6 +171,28 @@ export const resolveExternal =
     } else {
       const status = context.params.resolve
       const { isPaginated, data } = getResult(context)
+      const previousDispatch = context.dispatch
+      // Every object whose DISPATCH cache entry is newly created by this hook
+      // call. On failure all entries are removed, turning the resolution into
+      // an all-or-nothing transaction; dispatches that already existed (from
+      // a nested service call or a concurrent request) are reused untouched.
+      const owned = new Set<any>()
+
+      const cacheDispatch = (current: any, dispatch: any) => {
+        // Nested or concurrent resolutions may have set dispatch while the
+        // resolvers were awaited.
+        const existing = getDispatch(current)
+
+        if (existing !== null) {
+          return existing
+        }
+
+        setDispatch(current, dispatch)
+        owned.add(current)
+
+        return dispatch
+      }
+
       const resolveAndGetDispatch = async (current: any) => {
         const currentExistingDispatch = getDispatch(current)
 
@@ -173,21 +210,30 @@ export const resolveExternal =
           {} as Record<string, any>
         )
 
-        // Nested or concurrent resolutions may have set dispatch while the resolvers were awaited.
-        return getDispatch(current) ?? setDispatch(current, currentDispatch)
+        return cacheDispatch(current, currentDispatch)
       }
 
-      const result = await (Array.isArray(data)
-        ? Promise.all(data.map(resolveAndGetDispatch))
-        : resolveAndGetDispatch(data))
-      const dispatch = isPaginated
-        ? {
-            ...context.result,
-            data: result
-          }
-        : result
+      try {
+        const result = await (Array.isArray(data)
+          ? Promise.all(data.map(resolveAndGetDispatch))
+          : resolveAndGetDispatch(data))
+        const dispatch = isPaginated
+          ? {
+              ...context.result,
+              data: result
+            }
+          : result
 
-      context.dispatch = getDispatch(context.result) ?? setDispatch(context.result, dispatch)
+        context.dispatch = cacheDispatch(context.result, dispatch)
+      } catch (error) {
+        // Roll back every DISPATCH entry this transaction created so a retry
+        // starts from the same unmodified state and no partially resolved
+        // shape can leak through context.dispatch or the cache.
+        owned.forEach(deleteDispatch)
+        context.dispatch = previousDispatch
+
+        throw error
+      }
     }
   }
 

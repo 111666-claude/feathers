@@ -71,6 +71,12 @@ export interface ResolverStatus<T, C> {
   stack: PropertyResolver<T, any, C>[]
 }
 
+/**
+ * Format a resolver status path (e.g. `['user', 'name']`) as a dotted
+ * property path (`user.name`).
+ */
+const resolverPath = (path: string[] = []) => path.join('.')
+
 export class Resolver<T, C> {
   readonly _type!: T
   public propertyNames: (keyof T)[]
@@ -99,15 +105,19 @@ export class Resolver<T, C> {
     const resolver = this.options.properties[name]
     const value = (data as any)[name]
     const { path = [], stack = [] } = status || {}
+    const propertyPath = [...path, name as string]
 
-    // This prevents circular dependencies
+    // A resolver that is already on the stack would recurse forever. Report
+    // the cycle with its full property path instead of silently dropping it.
+    // A plain Error is thrown on purpose so the surrounding resolve() wraps
+    // it into the regular BadRequest envelope at the failing property path.
     if (stack.includes(resolver)) {
-      return undefined
+      throw new Error(`Circular resolver reference at '${resolverPath(propertyPath)}'`)
     }
 
     const resolverStatus = {
       ...status,
-      path: [...path, name as string],
+      path: propertyPath,
       stack: [...stack, resolver]
     }
 
@@ -159,7 +169,14 @@ export class Resolver<T, C> {
           } catch (error: any) {
             // TODO add error stacks
             const convertedError =
-              typeof error.toJSON === 'function' ? error.toJSON() : { message: error.message || error }
+              typeof error.toJSON === 'function'
+                ? error.toJSON()
+                : {
+                    // Include the full property path so nested or circular
+                    // resolver failures can be traced to their origin
+                    path: [...(status?.path || []), name as string],
+                    message: error.message || error
+                  }
 
             errors[name] = convertedError
             hasErrors = true

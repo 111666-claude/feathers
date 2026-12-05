@@ -67,13 +67,16 @@ export const validateData = <H extends HookContext>(schema: Schema<any> | DataVa
 
     if (validator) {
       try {
-        if (Array.isArray(data)) {
-          context.data = await Promise.all(data.map((current) => validator(current)))
-        } else {
-          context.data = await validator(data)
-        }
+        // Validate every entry against working copies first. The original
+        // context.data is only replaced when all entries pass, so a single
+        // invalid record cannot leave the others half-validated.
+        const validated = Array.isArray(data)
+          ? await Promise.all(data.map((current) => validator(current)))
+          : await validator(data)
 
-        Object.defineProperty(context.data, VALIDATED, { value: true })
+        // The VALIDATED marker is stamped on the committed value only.
+        Object.defineProperty(validated, VALIDATED, { value: true })
+        context.data = validated
       } catch (error: any) {
         throw error.ajv ? new BadRequest(error.message, error.errors) : error
       }
